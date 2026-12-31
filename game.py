@@ -1,6 +1,10 @@
 import pygame
 import sys
 import copy
+import re
+import tkinter as tk
+from tkinter import filedialog
+from datetime import datetime
 
 PIECES = {
     "I5": [(0, 0), (0, -1), (0, 1), (0, -2), (0, 2)],
@@ -128,10 +132,9 @@ class Game:
 
         # Initialize player pieces lists
         # Warning: index 0 is unused/None to match player numbers 1-4
-        pieces_player = self.five_pieces + self.four_pieces + self.three_pieces + self.two_pieces + self.one_piece  # All pieces for Player
+        self.pieces_player_int = self.five_pieces + self.four_pieces + self.three_pieces + self.two_pieces + self.one_piece  # All pieces for Player
         # pieces_player = copy.deepcopy(five_pieces)  # Only five-cell pieces for testing
-        self.pieces_players = [[]] + [copy.deepcopy(pieces_player) for _ in range(4)]  # Create separate copies for each of the 4 players
-        print(len(self.pieces_players))
+        self.pieces_players = [[]] + [copy.deepcopy(self.pieces_player_int) for _ in range(4)]  # Create separate copies for each of the 4 players
 
         self.turn_count = 0
         self.move_history = []
@@ -145,8 +148,12 @@ class Game:
         self.hovered_cell = None  # To track hovered cells
         self.hovered_cells = []  # To track all hovered cells for the current piece
         self.piece_hitboxes = []
+        self.history_button_hitboxes = []
+        self.history_scroll = 0
         self.inventory_font = pygame.font.Font(None, 14)
         self.inventory_label_font = pygame.font.Font(None, 18)
+        self.history_font = pygame.font.Font(None, 14)
+        self.history_button_font = pygame.font.Font(None, 16)
 
         self.starting_corners = {
             1: (0, 0), # Top-Left
@@ -203,7 +210,46 @@ class Game:
             "rotate_ccw": pygame.K_DOWN,
             "rotate_cw": pygame.K_UP,
             "flip_piece": pygame.K_RSHIFT,
+            "pass": pygame.K_p
         }
+
+    def to_sgf(self):
+        nodes = "".join(f";{m['color']}[{m['notation']}]" for m in self.move_history)
+        return f"(;GM[Blokus]{nodes})"
+
+    def save_to_file(self):
+        """Open a native save dialog and write the current SGF history."""
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        initial_file = datetime.now().strftime("%Y-%m-%d_%H-%M-%S.sgf")
+        filename = filedialog.asksaveasfilename(
+            parent=root,
+            initialfile=initial_file,
+            defaultextension=".sgf",
+            filetypes=[("SGF files", "*.sgf"), ("All files", "*.*")]
+        )
+        root.destroy()
+        if not filename:
+            return False
+        with open(filename, "w", encoding="utf-8") as file:
+            file.write(self.to_sgf())
+        return True
+
+    def load_from_file(self):
+        """Open a native load dialog and reset the game from the selected SGF."""
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        filename = filedialog.askopenfilename(
+            parent=root,
+            filetypes=[("SGF files", "*.sgf"), ("All files", "*.*")]
+        )
+        root.destroy()
+        if not filename:
+            return False
+        self.reset_from_sgf(filename, start_at="end")
+        return True
 
     def get_piece_coords(self, piece):
         """Return coordinate offsets from either a named or unnamed piece."""
@@ -216,6 +262,17 @@ class Game:
         if isinstance(piece, tuple) and len(piece) == 2 and isinstance(piece[self.str_idx], str):
             return piece[self.str_idx]
         return ""
+
+    def draw_history_piece(self, cells, origin_x, origin_y, color):
+        # Normalize absolute board cells to preserve the exact placed orientation.
+        min_x = min(x for x, _ in cells)
+        min_y = min(y for _, y in cells)
+        cell_size = 6
+        for x, y in cells:
+            cell_rect = pygame.Rect(origin_x + (x - min_x) * cell_size,
+                                    origin_y + (y - min_y) * cell_size,
+                                    cell_size - 1, cell_size - 1)
+            draw_glossy_cell(self.screen, cell_rect, color)
 
     def run(self):
         while self.running:
@@ -243,6 +300,125 @@ class Game:
             y = self.rows - int(token[1:])
             coords.append((x, y))
         return coords
+
+    def history_from_sgf(self, sgf_string):
+        """Parse Blokus SGF into player colors and existing move-history records."""
+        if not isinstance(sgf_string, str) or not sgf_string.strip():
+            raise ValueError("SGF string must not be empty")
+
+        move_history = []
+        pieces_players = [[]] + [copy.deepcopy(self.pieces_player_int) for _ in range(4)]
+        _, shape_to_piece = generate_orientations(PIECES)
+        board = [[0 for _ in range(self.cols)] for _ in range(self.rows)]
+        starting_corners = {
+            1: (0, 0),
+            2: (self.cols - 1, 0),
+            3: (self.cols - 1, self.rows - 1),
+            4: (0, self.rows - 1),
+        }
+        placeable_corners = [[]] + [[starting_corners[p]] for p in range(1, 5)]
+
+        nodes = re.findall(r";([^;]*)", sgf_string)
+        if not nodes:
+            raise ValueError("SGF contains no nodes")
+
+        parsed_nodes = [
+            re.findall(r"([A-Z]+)\[((?:\\.|[^\]])*)\]", node)
+            for node in nodes
+        ]
+        canonical_colors = ["B", "Y", "R", "G"]
+        inferred_colors = []
+        for properties in parsed_nodes:
+            for prop, _ in properties:
+                if prop in canonical_colors and prop not in inferred_colors:
+                    inferred_colors.append(prop)
+        inferred_colors.extend(color for color in canonical_colors if color not in inferred_colors)
+        player_map = {color: player for player, color in enumerate(inferred_colors, 1)}
+        player_colors = [None] + inferred_colors
+
+        for properties in parsed_nodes:
+            for prop, value in properties:
+                value = value.replace(r"\]", "]").replace(r"\[", "[")
+                if prop == "GM":
+                    if value.lower() != "blokus":
+                        raise ValueError(f"Unsupported game type: {value}")
+                    continue
+                if prop not in player_map:
+                    continue
+
+                player = player_map[prop]
+                notation = value
+                cells = self.notation_to_coords(notation)
+                piece_index = None
+                piece_offsets = None
+                if cells:
+                    shape = normalize(cells)
+                    piece_name = shape_to_piece.get(shape)
+                    if piece_name is None:
+                        raise ValueError(f"Unknown piece shape in move: {notation}")
+                    piece_index = next((
+                        i for i, piece in enumerate(pieces_players[player])
+                        if self.get_piece_name(piece) == piece_name
+                    ), None)
+                    if piece_index is None:
+                        raise ValueError(f"Piece not in inventory: {piece_name}")
+                    piece_offsets = pieces_players[player].pop(piece_index)
+
+                move_history.append({
+                    "turn": len(move_history),
+                    "player": player,
+                    "color": prop,
+                    "notation": notation,
+                    "cells": cells,
+                    "piece_index": piece_index,
+                    "piece_offsets": piece_offsets,
+                    "prev_corners": [set(c) for c in placeable_corners],
+                })
+
+                for x, y in cells:
+                    board[y][x] = player
+                replay = copy.copy(self)
+                replay.grid = board
+                replay.turn_count = len(move_history) - 1
+                replay.update_placeable_corners()
+                placeable_corners = [set(c) for c in replay.placeable_corners]
+
+        return player_colors, move_history
+
+    def reset_from_sgf(self, sgf_file, start_at="end"):
+        """Load an SGF file and reset the live game at history start or end."""
+        if start_at not in ("beginning", "end"):
+            raise ValueError("start_at must be 'beginning' or 'end'")
+
+        with open(sgf_file, "r", encoding="utf-8") as file:
+            sgf_string = file.read()
+        player_colors, move_history = self.history_from_sgf(sgf_string)
+
+        self.pieces_players = [[]] + [copy.deepcopy(self.pieces_player_int) for _ in range(4)]
+        self.grid = [[0 for _ in range(self.cols + 2 * self.grid_invisible_border)]
+                     for _ in range(self.rows + 2 * self.grid_invisible_border)]
+        self.player_colors = player_colors
+        self.move_history = move_history
+        self.turn_count = 0
+        self.player_turn = 1
+        self.placeable_corners = [[]] + [
+            [self.starting_corners[player]] for player in range(1, 5)
+        ]
+
+        if start_at == "end":
+            for move in move_history:
+                player = move["player"]
+                if move["piece_offsets"] is not None:
+                    self.place_cells(move["cells"], player)
+                    self.pieces_players[player].pop(move["piece_index"])
+                self.turn_count += 1
+                self.player_turn = (player % 4) + 1
+            self.update_placeable_corners()
+
+        self.refresh_current_piece()
+        self.hovered_cell = None
+        self.hovered_cells = []
+        return True
     
     def rotate_piece(self, piece, clockwise=True):
         if clockwise:
@@ -380,7 +556,7 @@ class Game:
         removed_piece = self.pieces_players[player].pop(piece_index)
 
         # 3. Save move record (keep a snapshot of corners for effortless undo)
-        self.move_history.append({
+        move_dict = {
             "turn": self.turn_count,
             "player": player,
             "color": self.player_colors[player],
@@ -389,7 +565,18 @@ class Game:
             "piece_index": piece_index,
             "piece_offsets": removed_piece,
             "prev_corners": [set(c) for c in self.placeable_corners],
-        })
+        }
+
+        if len(self.move_history) == self.turn_count:  # We are going into unseen territory.
+            self.move_history.append(move_dict)
+        elif len(self.move_history) > self.turn_count:
+            move_dict_prev = self.move_history[self.turn_count]
+            if move_dict_prev["notation"] == move_dict["notation"]:  # If we are making the same move as in the history.
+                pass
+            else:
+                self.move_history[self.turn_count] = move_dict
+                # Delete the history past this move.
+                self.move_history = self.move_history[:self.turn_count + 1]
 
         # 4. Update corners for all players (since placing blocks opponents' corners too)
         self.update_placeable_corners()
@@ -403,7 +590,7 @@ class Game:
 
     def record_pass(self, player):
         """Records a pass turn when the player cannot place any piece."""
-        self.move_history.append({
+        move_dict = {
             "turn": self.turn_count,
             "player": player,
             "color": self.player_colors[player],
@@ -412,17 +599,33 @@ class Game:
             "piece_index": None,
             "piece_offsets": None,
             "prev_corners": [set(c) for c in self.placeable_corners],
-        })
+        }
 
+        if len(self.move_history) == self.turn_count:  # We are going into unseen territory.
+            self.move_history.append(move_dict)
+        elif len(self.move_history) > self.turn_count:
+            move_dict_prev = self.move_history[self.turn_count - 1]
+            if move_dict_prev["notation"] == move_dict["notation"]:  # If we are making the same move as in the history.
+                pass
+            else:
+                self.move_history[self.turn_count] = move_dict
+                # Delete the history past this move.
+                self.move_history = self.move_history[:self.turn_count + 1]
+
+        self.update_placeable_corners()
         self.turn_count += 1
-        self.advance_turn()
+        self.player_turn = (self.player_turn % 4) + 1
+        self.refresh_current_piece()
 
     def undo_last_move(self):
         """Reverts the most recent move or pass."""
         if not self.move_history:
             return False
 
-        last = self.move_history.pop()
+        if (self.turn_count - 1) < 0:
+            return False
+        
+        last = self.move_history[self.turn_count - 1]
         player = last["player"]
 
         # 1. Clear cells back to Neutral (0) if it wasn't a pass
@@ -440,6 +643,35 @@ class Game:
         self.refresh_current_piece()
         return True
 
+    def redo_last_move(self):
+        """Reapplies the next move or pass from the current history position."""
+        if not self.move_history or self.turn_count >= len(self.move_history):
+            return False
+
+        # turn_count is the next history index, so this entry is the redo target.
+        next_move = self.move_history[self.turn_count]
+        player = next_move["player"]
+
+        # Passes have no cells or piece to restore.
+        if next_move["piece_offsets"] is not None:
+            self.place_cells(next_move["cells"], player)
+            self.pieces_players[player].pop(next_move["piece_index"])
+
+        self.update_placeable_corners()
+        self.turn_count += 1
+        self.player_turn = (player % 4) + 1
+        self.refresh_current_piece()
+        return True
+
+    def go_to_history_start(self):
+        # undo_last_move returns False when the history position reaches the start.
+        while self.undo_last_move():
+            pass
+
+    def go_to_history_end(self):
+        # redo_last_move returns False when the history position reaches the end.
+        while self.redo_last_move():
+            pass
     
     def events(self):
         for event in pygame.event.get():
@@ -463,23 +695,60 @@ class Game:
                 if event.key == self.KEYBINDS["flip_piece"]:  # Flip piece
                     self.current_piece = self.flip_piece(self.current_piece)
 
+                # Pass
+                if event.key == self.KEYBINDS["pass"]:
+                    self.record_pass(self.player_turn)
+
+                # REDO MOVE
+                mods = pygame.key.get_mods()
+                if event.key == pygame.K_RCTRL:
+                    self.redo_last_move()
+                if event.key == pygame.K_y and mods & pygame.KMOD_CTRL:
+                    self.redo_last_move()
+
                 # UNDO MOVE
-                if event.key == pygame.K_LSHIFT:
+                if event.key == pygame.K_z and mods & pygame.KMOD_CTRL:
                     self.undo_last_move()
-            
+
             if event.type == pygame.MOUSEWHEEL:
-                # Switch piece on mouse scroll
-                if event.y > 0:  # Scroll up
-                    self.current_piece_index = (self.current_piece_index - 1) % len(self.pieces_players[self.player_turn])
-                    self.current_piece = self.get_piece_coords(self.pieces_players[self.player_turn][self.current_piece_index])
-                elif event.y < 0:  # Scroll down
-                    self.current_piece_index = (self.current_piece_index + 1) % len(self.pieces_players[self.player_turn])
-                    self.current_piece = self.get_piece_coords(self.pieces_players[self.player_turn][self.current_piece_index])
+                # Right-side wheel scrolls history; left-side wheel switches pieces.
+                if pygame.mouse.get_pos()[0] >= self.offset_x + self.grid_width:
+                    if event.y > 0:
+                        self.history_scroll -= 1
+                    elif event.y < 0:
+                        self.history_scroll += 1
+                else:
+                    if event.y > 0:  # Scroll up
+                        self.current_piece_index = (self.current_piece_index - 1) % len(self.pieces_players[self.player_turn])
+                        self.current_piece = self.get_piece_coords(self.pieces_players[self.player_turn][self.current_piece_index])
+                    elif event.y < 0:  # Scroll down
+                        self.current_piece_index = (self.current_piece_index + 1) % len(self.pieces_players[self.player_turn])
+                        self.current_piece = self.get_piece_coords(self.pieces_players[self.player_turn][self.current_piece_index])
             
             # Place piece on mouse click if possible
             if event.type == pygame.MOUSEBUTTONDOWN:
                 mouse_x, mouse_y = event.pos
-                if mouse_x < self.offset_x or mouse_x >= self.offset_x + self.grid_width:
+                # Right-side clicks control history; left-side clicks select inventory.
+                if mouse_x >= self.offset_x + self.grid_width:
+                    if event.button == 1:
+                        for rect, action in self.history_button_hitboxes:
+                            if rect.collidepoint(event.pos):
+                                if action == "start":
+                                    self.go_to_history_start()
+                                elif action == "undo":
+                                    self.undo_last_move()
+                                elif action == "redo":
+                                    self.redo_last_move()
+                                elif action == "end":
+                                    self.go_to_history_end()
+                                elif action == "save":
+                                    self.save_to_file()
+                                elif action == "load":
+                                    self.load_from_file()
+                                break
+                    continue
+
+                if mouse_x < self.offset_x:
                     if event.button == 1:
                         for rect, piece_index in self.piece_hitboxes:
                             if rect.collidepoint(event.pos):
@@ -560,7 +829,11 @@ class Game:
         slot_color = (55, 65, 75)
         current_color = self.color_placed[self.player_colors[self.player_turn]]
         left_panel = pygame.Rect(0, 0, self.offset_x, self.screen.get_height())
+        right_panel = pygame.Rect(self.offset_x + self.grid_width, 0,
+                                  self.screen.get_width() - self.offset_x - self.grid_width,
+                                  self.screen.get_height())
         pygame.draw.rect(self.screen, panel_color, left_panel)
+        pygame.draw.rect(self.screen, panel_color, right_panel)
 
         label = self.inventory_label_font.render("PIECES", True, (220, 225, 230))
         self.screen.blit(label, (10, 10))
@@ -602,5 +875,108 @@ class Game:
                                         cell_size - 1, cell_size - 1)
                 draw_glossy_cell(self.screen, cell_rect, current_color)
 
+        history_label = self.inventory_label_font.render("HISTORY", True, (220, 225, 230))
+        self.screen.blit(history_label, (self.offset_x + self.grid_width + 10, 10))
+        pygame.draw.line(self.screen, (100, 110, 120),
+                         (self.offset_x + self.grid_width + 10, 40),
+                         (self.screen.get_width() - 10, 40))
+
+        visible_rows = 10
+        row_height = 40
+        history_rect = pygame.Rect(self.offset_x + self.grid_width + 5, 85,
+                                   self.screen.get_width() - self.offset_x - self.grid_width - 10,
+                                   400)
+        pygame.draw.rect(self.screen, slot_color, history_rect)
+        pygame.draw.rect(self.screen, (100, 110, 120), history_rect, 1)
+        divider_x = history_rect.right - 45
+        pygame.draw.line(self.screen, (100, 110, 120),
+                         (divider_x, history_rect.y),
+                         (divider_x, history_rect.bottom))
+        for row in range(visible_rows + 1):
+            line_y = history_rect.y + row * row_height
+            pygame.draw.line(self.screen, (80, 90, 100),
+                             (history_rect.x, line_y),
+                             (history_rect.right, line_y))
+
+        history_scroll_max = max(0, len(self.move_history) - visible_rows)
+        self.history_scroll = max(0, min(self.history_scroll, history_scroll_max))
+        # current_index is the last applied move; entries after it are redo candidates.
+        current_index = self.turn_count - 1
+        for row in range(visible_rows):
+            history_index = self.history_scroll + row
+            if history_index >= len(self.move_history):
+                break
+            move = self.move_history[history_index]
+            row_rect = pygame.Rect(history_rect.x, history_rect.y + row * row_height,
+                                   history_rect.width, row_height)
+            if history_index == current_index:
+                pygame.draw.rect(self.screen, (65, 75, 85), row_rect)
+                pygame.draw.rect(self.screen, self.color_placed[self.player_colors[move['player']]], row_rect, 1)
+            notation = move["notation"] or "PASS"
+            text = f"{history_index + 1}. {self.player_colors[move['player']]} {notation}"
+            if history_index == current_index:
+                text_color = (255, 255, 255)
+                text = f"> {text}"
+            elif history_index < self.turn_count:
+                text_color = (220, 225, 230)
+            else:
+                text_color = (120, 125, 130)
+            text_surface = self.history_font.render(text, True, text_color)
+            self.screen.blit(text_surface,
+                             (history_rect.x + 5, history_rect.y + row * row_height + 8))
+
+            if move["cells"]:
+                # The placed cells preserve the exact rotation/flip configuration.
+                cells = move["cells"]
+                shape_origin_x = history_rect.right - 35
+                shape_origin_y = history_rect.y + row * row_height + 5
+                if history_index <= current_index:
+                    shape_color = self.color_placed[self.player_colors[move["player"]]]
+                else:
+                    shape_color = (120, 125, 130)
+                self.draw_history_piece(cells, shape_origin_x, shape_origin_y, shape_color)
+
+        if history_scroll_max > 0:
+            # Keep the scrollbar thumb proportional to the visible history window.
+            scrollbar_x = history_rect.right - 7
+            scrollbar_height = history_rect.height
+            thumb_height = max(10, int(scrollbar_height * visible_rows / len(self.move_history)))
+            thumb_y = history_rect.y + int(
+                (scrollbar_height - thumb_height) * self.history_scroll / history_scroll_max
+            )
+            pygame.draw.rect(self.screen, (100, 110, 120),
+                             (scrollbar_x, history_rect.y, 5, scrollbar_height))
+            pygame.draw.rect(self.screen, (0, 0, 0),
+                             (scrollbar_x, thumb_y, 5, thumb_height))
+
+        self.history_button_hitboxes = []
+        file_button_labels = [("save", "SAVE"), ("load", "LOAD")]
+        file_button_width = 95
+        file_button_y = 500
+        for index, (action, label) in enumerate(file_button_labels):
+            button_rect = pygame.Rect(self.offset_x + self.grid_width + 2 + index * 100,
+                                      file_button_y, file_button_width, 45)
+            self.history_button_hitboxes.append((button_rect, action))
+            pygame.draw.rect(self.screen, slot_color, button_rect)
+            pygame.draw.rect(self.screen, (100, 110, 120), button_rect, 1)
+            label_surface = self.history_button_font.render(label, True, (220, 225, 230))
+            self.screen.blit(label_surface,
+                             (button_rect.centerx - label_surface.get_width() // 2,
+                              button_rect.centery - label_surface.get_height() // 2))
+
+        # << goes to start, < undo, > redo, >> goes to end.
+        button_labels = [("start", "<<"), ("undo", "<"), ("redo", ">"), ("end", ">>")]
+        button_width = 45
+        button_y = 545
+        for index, (action, label) in enumerate(button_labels):
+            button_rect = pygame.Rect(self.offset_x + self.grid_width + 2 + index * 50,
+                                      button_y, button_width, 45)
+            self.history_button_hitboxes.append((button_rect, action))
+            pygame.draw.rect(self.screen, slot_color, button_rect)
+            pygame.draw.rect(self.screen, (100, 110, 120), button_rect, 1)
+            label_surface = self.history_button_font.render(label, True, (220, 225, 230))
+            self.screen.blit(label_surface,
+                             (button_rect.centerx - label_surface.get_width() // 2,
+                              button_rect.centery - label_surface.get_height() // 2))
 
         pygame.display.flip()  # Update the display
